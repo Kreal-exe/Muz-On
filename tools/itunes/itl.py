@@ -3,8 +3,10 @@
 
   itl.py read   <file.itl> [--tracks N] [--items]
   itl.py write  --template old.itl --musicdb Library.musicdb [--order playlist-order.txt]
-                [--path-map /Users/me/Music=D:\\Music ...] [--flatten-smart] --out new.itl
+                [--changes library-changes.json] [--path-map /Users/me/Music=D:\\Music ...]
+                [--flatten-smart] --out new.itl
   itl.py verify <file.itl> --musicdb Library.musicdb [--order playlist-order.txt]
+                [--changes library-changes.json]
 
 File layout, as far as this tool needs it (see README.md):
   outer header "hdfm" (big-endian): header length, file length, ..., version string at 0x10,
@@ -23,6 +25,7 @@ import os
 import struct
 import subprocess
 import sys
+import unicodedata
 import urllib.parse
 import zlib
 
@@ -417,6 +420,141 @@ def windows_url(win):
     return "file://localhost/" + urllib.parse.quote(win.replace("\\", "/"), safe="/:()$'&,@!+~=*")
 
 
+def name_key(path):
+    # Mac file names are decomposed (NFD), names copied to Windows usually composed (NFC), and a
+    # space ending a name copied from a Mac arrives as U+F028 (SMB). One key for all spellings.
+    return unicodedata.normalize("NFC", path.replace("\uf028", " ")).casefold().replace(" ", "")
+
+
+class Disk:
+    """The files under the Windows side of the path maps, when this runs on the Windows computer:
+    a mapped path that is not there under its Mac spelling is replaced by the file's real name."""
+
+    def __init__(self, maps):
+        self.names = {}
+        for _, win in maps:
+            if not os.path.isdir(win + "\\"):
+                continue
+            for root, _, files in os.walk(win + "\\"):
+                for f in files:
+                    p = os.path.join(root, f)
+                    self.names.setdefault(name_key(p), p)
+
+    def resolve(self, win):
+        if win is None or not self.names or os.path.exists(win):
+            return win
+        return self.names.get(name_key(win), win)
+
+
+class StringIds:
+    """iTunes keeps the strings of the artist-like fields (artist, album artist, composer and the
+    album and artist lists) in one table keyed by the string id, so ids counted per field make one
+    track show another's text (an artist shown as the composer that got the same number). The
+    template gives one id per text across fields; so does this, above every id the template uses."""
+
+    def __init__(self, inner):
+        top = 0
+        p = inner.find(b"mhoh")
+        while p != -1:
+            if p + 32 <= len(inner):
+                hl, tl, _, sid, _, enc, length = struct.unpack_from("<IIIIIII", inner, p + 4)
+                if hl == 24 and 40 <= tl < 1 << 20 and enc in (1, 2, 3) and 40 + length <= tl and sid < 1 << 24:
+                    top = max(top, sid)
+            p = inner.find(b"mhoh", p + 4)
+        self.next = top + 1
+        self.ids = {}
+
+    def of(self, text):
+        sid = self.ids.get(text)
+        if sid is None:
+            sid = self.ids[text] = self.next
+            self.next += 1
+        return sid
+
+    def renumber(self, raw):
+        """An album or artist entry of the template with its strings numbered the same way."""
+        b = bytearray(raw)
+        q = u32(b, 4)
+        while q + 40 <= len(b) and b[q:q + 4] == b"mhoh":
+            enc, length = u32(b, q + 24), u32(b, q + 28)
+            if enc in (1, 2, 3):
+                put32(b, q + 16, self.of(b[q + 40:q + 40 + length].decode("utf-16-le" if enc == 1 else "utf-8", "replace")))
+            q += u32(b, q + 8)
+        return bytes(b)
+
+
+# ---------------------------------------------------------------- changes waiting on the phone
+
+F_LOVED = 0x9A
+
+
+def rule_matches(rules, t):
+    """A smart playlist's rules ("SLst", big-endian) against a Music track, as Muz On evaluates them
+    (data/SmartRules.kt); None for a rule it does not know."""
+    count, any_of = struct.unpack_from(">II", rules, 8)
+    i, results = 136, []
+    for _ in range(count):
+        field, logic = struct.unpack_from(">II", rules, i)
+        length = struct.unpack_from(">I", rules, i + 52)[0]
+        data = rules[i + 56:i + 56 + length]
+        i += 56 + length
+        op = logic & 0xFFFFFF
+        if field == 0:
+            r = rule_matches(data, t)
+        elif field in (2, 3, 4, 8, 0x47, 0x12, 0x0E):
+            value = data.decode("utf-16-be").lower()
+            kind = {2: 2, 3: 3, 4: 4, 8: 5, 0x47: 0x1B}.get(field)
+            text = t["strings"].get(kind, "").lower() if kind else ""
+            r = {1: text == value, 2: value in text, 4: text.startswith(value), 8: text.endswith(value)}.get(op)
+        elif len(data) >= 8:
+            a = struct.unpack_from(">q", data, 0)[0]
+            v = {F_LOVED: 2 if t["loved"] == 2 else 0, 0x16: t["plays"], 0x07: t["year"], 0x3C: 1}.get(field)
+            r = None if v is None else {1: v == a, 0x10: v > a, 0x40: v < a}.get(op)
+        else:
+            r = None
+        if r is None:
+            return None
+        results.append(not r if (logic >> 24) & 2 else r)
+    return any(results) if any_of == 1 else all(results)
+
+
+def apply_changes(tracks, playlists, path):
+    """Hearts set or taken off on the phone and not yet synced (Muz On's library-changes.json). iTunes
+    opens a smart playlist with the members stored in the file and does not evaluate it again, so the
+    members of every smart playlist are brought in line for the changed tracks: taken out where the
+    rules no longer hold, added at the end where they now do."""
+    import json
+    changes = json.load(open(path, encoding="utf-8"))
+    if changes.get("playlists"):
+        raise SystemExit("%s has playlist changes; apply them first (tools/sync-library.sh or "
+                         "tools/windows/sync-library.ps1)" % path)
+    by_pid = {t["pid"]: t for t in tracks}
+    changed = []
+    for f in changes.get("favourites", []):
+        t = by_pid.get(f["id"].upper())
+        if t is None:
+            print("heart for a track not in the library: %s" % f["id"], file=sys.stderr)
+            continue
+        t["loved"] = 2 if f["on"] else 0
+        changed.append(t)
+        print("heart from the phone: %s - %s %s" % (t["strings"].get(4, ""), t["strings"].get(S_TITLE, ""),
+                                                    "on" if f["on"] else "off"))
+    for p in user_musicdb_playlists(playlists):
+        if not p["rules"]:
+            continue
+        for t in changed:
+            hit = rule_matches(p["rules"], t)
+            if hit is None:
+                print("rules of %r not understood; its members kept" % p["name"], file=sys.stderr)
+                break
+            if not hit and t["pid"] in p["items"]:
+                p["items"] = [x for x in p["items"] if x != t["pid"]]
+                print("  taken out of %r" % p["name"])
+            elif hit and t["pid"] not in p["items"]:
+                p["items"] = p["items"] + [t["pid"]]
+                print("  added to %r" % p["name"])
+
+
 # ---------------------------------------------------------------- writing
 
 def neutral_track_headers(itl):
@@ -454,10 +592,12 @@ def artist_key(artist, album_artist):
 class Groups:
     """The album and artist lists. iTunes links every track to one entry of each (track header
     offsets 220 and 480). Entries of the template whose key is still used are kept as they are
-    (their artwork and flags included); the others are dropped and new ones made."""
+    (their artwork and flags included, their strings numbered by `sids`); the others are dropped
+    and new ones made."""
 
-    def __init__(self, itl, ids):
+    def __init__(self, itl, ids, sids):
         self.ids = ids
+        self.sids = sids
         self.old = {}
         for kind, tag in ((9, b"miah"), (11, b"miih")):
             entries = {}
@@ -473,14 +613,15 @@ class Groups:
                     entries.setdefault(key, head + b"".join(kids))
             self.old[kind] = entries
         self.used = {9: {}, 11: {}}
-        self.string_ids = collections.defaultdict(dict)
 
     def _entry(self, kind, key, strings):
         used = self.used[kind]
         if key in used:
             return u32(used[key], A_ID)
         old = self.old[kind].get(key)
-        if old is None:
+        if old is not None:
+            old = self.sids.renumber(old)
+        else:
             hl = 88 if kind == 9 else 100
             head = bytearray(hl)
             head[0:4] = b"miah" if kind == 9 else b"miih"
@@ -490,8 +631,7 @@ class Groups:
             kids = []
             for t, text in strings:
                 if text:
-                    sid = self.string_ids[t].setdefault(text, len(self.string_ids[t]) + 1)
-                    kids.append(make_text_mhoh(t, text, sid))
+                    kids.append(make_text_mhoh(t, text, self.sids.of(text)))
             put32(head, 12, len(kids))
             put32(head, 8, hl + sum(map(len, kids)))
             put32(head, A_ID, self.ids.take())
@@ -524,19 +664,24 @@ def stable_pid(*parts):
     return hashlib.sha1("|".join(parts).encode()).digest()[:8]
 
 
-def build_track(t, neutral, ids, string_ids, maps, problems, groups):
+def build_track(t, neutral, ids, sids, maps, disk, problems, groups):
     head = bytearray(neutral.get(t.get("filetype"), neutral[None]))
     tid = ids.take(2)
     put32(head, T_ID, tid)
     put32(head, T_ID2, tid + 1)
     groups.link(head, t["strings"])
     path = mac_path(t["strings"].get(S_URL, ""))
+    win = disk.resolve(to_windows(path, maps)) if path else None
     size, modified = 0, 0
-    if path and os.path.exists(path):
-        st = os.stat(path)
+    # Size and date from the file: on this Windows computer, or on the Mac.
+    local = win if win and os.path.exists(win) else path
+    if local and os.path.exists(local):
+        st = os.stat(local)
         size, modified = st.st_size, int(st.st_mtime) + MAC_EPOCH_OFFSET
+        if local == win and win != to_windows(path, maps):
+            problems["track file found on this computer under another spelling (NFC, U+F028)"] += 1
     elif path:
-        problems["track file missing on this Mac (size left 0)"] += 1
+        problems["track file found neither on this computer nor at its Mac path (size left 0)"] += 1
     put32(head, T_MODIFIED, modified)
     put32(head, T_SIZE, size)
     put32(head, T_SIZE2, size)
@@ -560,7 +705,6 @@ def build_track(t, neutral, ids, string_ids, maps, problems, groups):
     strings = dict(t["strings"])
     url = strings.pop(S_URL, "")
     if path:
-        win = to_windows(path, maps)
         if win is None:
             problems["track outside every --path-map (Mac path kept)"] += 1
             strings[S_URL] = "file://localhost" + urllib.parse.quote(path, safe="/:()$'&,@!+~=*")
@@ -574,9 +718,8 @@ def build_track(t, neutral, ids, string_ids, maps, problems, groups):
         text = strings[kind]
         if not text:
             continue
-        sid = string_ids[kind].setdefault(text, len(string_ids[kind]) + 1)
         enc = 2 if kind in (S_URL, 0x1D) else None
-        kids.append(make_text_mhoh(kind, text, sid, enc))
+        kids.append(make_text_mhoh(kind, text, sids.of(text), enc))
     put32(head, 12, len(kids))
     put32(head, 8, len(head) + sum(len(k) for k in kids))
     return tid, bytes(head) + b"".join(kids)
@@ -617,6 +760,8 @@ def write(args):
     itl = Itl(open(args.template, "rb").read())
     mdb_tracks, mdb_playlists = read_musicdb(args.musicdb)
     ordered = apply_order(mdb_playlists, open(args.order, encoding="utf-8").read()) if args.order else []
+    if args.changes:
+        apply_changes(mdb_tracks, mdb_playlists, args.changes)
 
     if args.path_map:
         maps = parse_path_maps(args.path_map)
@@ -630,12 +775,13 @@ def write(args):
 
     neutral = neutral_track_headers(itl)
     ids = Ids(itl.max_id() + 100)
-    groups = Groups(itl, ids)
-    string_ids = collections.defaultdict(dict)
+    sids = StringIds(itl.inner)
+    groups = Groups(itl, ids, sids)
+    disk = Disk(maps)
     problems = collections.Counter()
     pid_to_id, records, track_pids = {}, [], {}
     for t in mdb_tracks:
-        tid, rec = build_track(t, neutral, ids, string_ids, maps, problems, groups)
+        tid, rec = build_track(t, neutral, ids, sids, maps, disk, problems, groups)
         pid_to_id[t["pid"]] = tid
         track_pids[tid] = t["pid"]
         records.append(rec)
@@ -797,6 +943,8 @@ def cmd_verify(args):
     tracks, playlists = read_musicdb(args.musicdb)
     if args.order:
         apply_order(playlists, open(args.order, encoding="utf-8").read())
+    if args.changes:
+        apply_changes(tracks, playlists, args.changes)
     ok = True
 
     def check(cond, msg):
@@ -850,6 +998,7 @@ def main():
     w.add_argument("--template", required=True, help="the old iTunes Library.itl (read only)")
     w.add_argument("--musicdb", required=True, help="a copy of Library.musicdb")
     w.add_argument("--order", help="playlist-order.txt from tools/playlist-order.applescript")
+    w.add_argument("--changes", help="Muz On's library-changes.json: hearts set on the phone, not synced yet")
     w.add_argument("--path-map", action="append", default=[], metavar="MAC=WINDOWS",
                    help=r"e.g. /Users/me/Music=D:\Music (repeatable; derived from the template if left out)")
     w.add_argument("--flatten-smart", action="store_true",
@@ -860,6 +1009,7 @@ def main():
     v.add_argument("file")
     v.add_argument("--musicdb", required=True)
     v.add_argument("--order")
+    v.add_argument("--changes")
     a = ap.parse_args()
     try:
         {"read": cmd_read, "write": write, "verify": cmd_verify}[a.cmd](a)
